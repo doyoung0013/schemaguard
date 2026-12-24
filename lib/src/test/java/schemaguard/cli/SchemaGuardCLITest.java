@@ -121,6 +121,21 @@ class SchemaGuardCLITest {
     }
 
     @Test
+    void misspelledKeywordExitsThreeInsteadOfPassing() throws IOException {
+        // 전에는 앞의 것은 "변경 없음", 뒤의 것은 "if 테이블 삭제(영향 없음)"로 통과했다.
+        for (String mistyped : new String[]{"ALTER TABEL users DROP COLUMN email;", "DROP TABLE IF EXIST users;"}) {
+            Path report = tmp.resolve("report.json");
+
+            int code = run(sql(mistyped), "--report-path", report.toString());
+
+            assertEquals(SchemaGuardCLI.EXIT_PARSE_FAILURE, code, mistyped);
+            JsonNode json = readJson(report);
+            assertEquals(1, json.at("/summary/parseFailures").asInt(), mistyped);
+            assertTrue(json.at("/summary/blocked").asBoolean(), mistyped);
+        }
+    }
+
+    @Test
     void noChangesStillWritesReportAndExitsZero() throws IOException {
         Path report = tmp.resolve("report.json");
 

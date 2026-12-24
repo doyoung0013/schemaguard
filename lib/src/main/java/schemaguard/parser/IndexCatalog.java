@@ -1,6 +1,5 @@
 package schemaguard.parser;
 
-import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.Statement;
 import net.sf.jsqlparser.statement.alter.Alter;
@@ -130,7 +129,7 @@ public class IndexCatalog {
                 return true;
             }
 
-            Statement stmt = CCJSqlParserUtil.parse(sql);
+            Statement stmt = SqlMigrationParser.read(sql);
             if (stmt instanceof CreateTable ct)               applyCreateTable(ct, origin);
             else if (stmt instanceof CreateIndex ci)          applyCreateIndex(ci, origin);
             else if (stmt instanceof Alter alter)             applyAlter(alter, origin);

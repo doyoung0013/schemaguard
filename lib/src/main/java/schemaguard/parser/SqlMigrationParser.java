@@ -3,13 +3,17 @@ package schemaguard.parser;
 import schemaguard.model.ChangeType;
 import schemaguard.model.RiskLevel;
 import schemaguard.model.SchemaChange;
+import net.sf.jsqlparser.JSQLParserException;
 import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 import net.sf.jsqlparser.schema.Table;
+import net.sf.jsqlparser.statement.IfElseStatement;
 import net.sf.jsqlparser.statement.Statement;
+import net.sf.jsqlparser.statement.UnsupportedStatement;
 import net.sf.jsqlparser.statement.alter.Alter;
 import net.sf.jsqlparser.statement.alter.AlterExpression;
 import net.sf.jsqlparser.statement.alter.RenameTableStatement;
 import net.sf.jsqlparser.statement.create.index.CreateIndex;
+import net.sf.jsqlparser.statement.create.table.ColDataType;
 import net.sf.jsqlparser.statement.drop.Drop;
 import schemaguard.model.IndexDef;
 
@@ -18,6 +22,7 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -59,6 +64,43 @@ public class SqlMigrationParser {
             "ALTER\\s+TABLE\\s+" + IDENT + "\\s+DROP\\s+(?:INDEX|KEY)\\s+" + IDENT + "\\s*",
             Pattern.CASE_INSENSITIVE
     );
+
+    private static final String CHARSET_OPTION =
+            "(?:\\s+(?:DEFAULT\\s+)?(?:CHARACTER\\s+SET|CHARSET|COLLATE)\\s*=?\\s*['\"\\w]+)";
+
+    /**
+     * JSQLParser 는 모르지만 기존 테이블을 바꾸지 않는 MySQL 구문: 전문 검색 인덱스 추가, DB 생성, DB 기본 문자셋 변경.
+     * 앞부분만 보면 ALTER SCHEMA a RENAME TO b 나 ';' 가 빠져 뒤에 붙은 구문까지 통과하므로 구문 전체를 맞춰 본다.
+     */
+    private static final Pattern HARMLESS = Pattern.compile(
+            "CREATE\\s+FULLTEXT\\s+INDEX\\s+" + IDENT + "\\s+ON\\s+" + IDENT
+                    + "\\s*\\((?:[^()]++|\\(\\d+\\))++\\)(?:\\s+WITH\\s+PARSER\\s+\\w+)?"
+                    + "|CREATE\\s+DATABASE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(?:`[^`]+`|\\w+)" + CHARSET_OPTION + "*"
+                    + "|ALTER\\s+(?:DATABASE|SCHEMA)(?:\\s+(?:`[^`]+`|\\w+))?" + CHARSET_OPTION + "+",
+            Pattern.CASE_INSENSITIVE
+    );
+
+    /** 컬럼 정의에서 타입 뒤에 올 수 있는 속성 (MySQL·MariaDB·PostgreSQL) */
+    private static final Set<String> COLUMN_ATTRIBUTES = Set.of(
+            "NOT", "NULL", "UNSIGNED", "SIGNED", "ZEROFILL", "BINARY", "CHARACTER", "AUTO_INCREMENT",
+            "PRIMARY", "UNIQUE", "KEY", "FIRST", "VISIBLE", "INVISIBLE",
+            "GENERATED", "ALWAYS", "BY", "VIRTUAL", "STORED", "PERSISTENT",
+            "ENFORCED", "DEFERRABLE", "ON", "CASCADE", "RESTRICT", "ACTION");
+
+    /** 바로 뒤에 값이나 이름이 오는 속성: DEFAULT now(), AFTER email, CHECK (age > 0). VARYING 은 'x'::character varying(10) */
+    private static final Set<String> ATTRIBUTES_WITH_VALUE = Set.of(
+            "DEFAULT", "COMMENT", "COLLATE", "SET", "CHARSET", "AFTER", "AS", "IDENTITY", "CHECK", "CONSTRAINT",
+            "REFERENCES", "MATCH", "UPDATE", "DELETE", "INITIALLY", "SRID", "STORAGE", "COLUMN_FORMAT", "VARYING");
+
+    private static final Pattern WORD = Pattern.compile("[A-Z_]\\w*");
+    private static final Pattern OPERATOR = Pattern.compile("[^\\w()'\"`]+");
+
+    /** CREATE [종류] INDEX */
+    private static final Set<String> INDEX_TYPES = Set.of(
+            "", "UNIQUE", "FULLTEXT", "SPATIAL", "BITMAP", "CLUSTERED", "NONCLUSTERED");
+
+    /** DROP TABLE t 뒤에 올 수 있는 단어 */
+    private static final Set<String> DROP_TABLE_OPTIONS = Set.of("CASCADE", "RESTRICT", "CONSTRAINTS");
 
     /** FK 역할 컬럼명 판단: suffix가 _id, _fk, _key */
     private static final Pattern FK_COLUMN_SUFFIX =
@@ -174,7 +216,7 @@ public class SqlMigrationParser {
             return List.of(indexDrop(ident(dropIndex.group(1)), ident(dropIndex.group(2))));
         }
 
-        Statement stmt = CCJSqlParserUtil.parse(sql);
+        Statement stmt = read(sql);
         if (stmt instanceof Alter alter) {
             return handleAlter(alter);
         }
@@ -199,6 +241,22 @@ public class SqlMigrationParser {
             return result;
         }
         return List.of();
+    }
+
+    /**
+     * JSQLParser 로 구문 하나를 읽는다. 읽지 못하면 예외를 던진다.
+     *
+     * JSQLParser 는 모르는 ALTER·CREATE 를 예외 대신 UnsupportedStatement 로 돌려준다
+     * (ALTER TABEL users DROP COLUMN email, MariaDB 의 ALTER IGNORE TABLE ...). IF ... ALTER TABLE ... 은 안의 구문을 보지 않는다.
+     * 둘 다 "변경 없음"이 아니라 "읽지 못함"이다.
+     */
+    static Statement read(String sql) throws JSQLParserException {
+        Statement stmt = CCJSqlParserUtil.parse(sql);
+        boolean notRead = stmt instanceof UnsupportedStatement || stmt instanceof IfElseStatement;
+        if (notRead && !HARMLESS.matcher(sql).matches()) {
+            throw new IllegalArgumentException("Unrecognized statement: misspelled keyword or unsupported syntax");
+        }
+        return stmt;
     }
 
     /** 구문 텍스트만 (IndexCatalog 가 이전 마이그레이션을 적용할 때 쓴다). */
@@ -398,7 +456,7 @@ public class SqlMigrationParser {
 
                 case "ALTER" -> {
                     // ALTER [COLUMN] col SET NOT NULL | TYPE t | SET DATA TYPE t (PostgreSQL 등)
-                    // DROP NOT NULL, SET/DROP DEFAULT는 기존 코드를 깨지 않으므로 무시한다.
+                    // DROP NOT NULL, SET/DROP DEFAULT, SET INVISIBLE·STATISTICS 등은 기존 코드를 깨지 않으므로 무시한다.
                     if (expr.getColDataTypeList() == null || expr.getColDataTypeList().isEmpty()) {
                         break;
                     }
@@ -408,14 +466,20 @@ public class SqlMigrationParser {
                     if (norm.contains(" SET NOT NULL ")) {
                         result.add(new SchemaChange(table, col, ChangeType.ADD_NOT_NULL, RiskLevel.MEDIUM));
                     } else if (norm.contains(" SET DATA TYPE ") || norm.contains(" TYPE ")) {
+                        // SET DATA TYPE t 는 JSQLParser 가 "SET 타입"으로 읽으므로 컬럼 정의로 검사하지 않는다.
+                        if (!norm.contains(" SET ")) requireReadable(expr.getColDataTypeList().get(0));
                         result.add(new SchemaChange(table, col, ChangeType.MODIFY_TYPE, RiskLevel.HIGH)
                                 .withColumnDef(columnDef(expr.getColDataTypeList().get(0))));
+                    } else if (!norm.matches(".* SET (DEFAULT|VISIBLE|INVISIBLE|STATISTICS|STORAGE) .*")) {
+                        // SET NOT NUL, TYP BIGINT 처럼 오타가 있거나 모르는 동작
+                        throw new IllegalArgumentException("Unrecognized ALTER COLUMN clause: " + expr);
                     }
                 }
 
                 case "MODIFY", "CHANGE" -> {
                     if (expr.getColDataTypeList() != null && !expr.getColDataTypeList().isEmpty()) {
                         AlterExpression.ColumnDataType cdt = expr.getColDataTypeList().get(0);
+                        requireReadable(cdt);
                         String col = ident(cdt.getColumnName());
 
                         // 최종 분류(호환/축소/NOT NULL/비호환)는 엔티티 매핑과 비교하는 ChangeClassifier 가 한다.
@@ -429,6 +493,9 @@ public class SqlMigrationParser {
                 }
 
                 case "ADD" -> {
+                    if (expr.getColDataTypeList() != null) {
+                        expr.getColDataTypeList().forEach(SqlMigrationParser::requireReadable);
+                    }
                     if (exprStr.contains("UNIQUE")) {
                         List<String> cols = uniqueColumns(expr);
                         result.add(new SchemaChange(
@@ -475,6 +542,51 @@ public class SqlMigrationParser {
     }
 
     /**
+     * 컬럼 정의를 제대로 읽었는지 확인한다. 모르는 단어가 남아 있으면 예외를 던진다.
+     *
+     * JSQLParser 는 ADD·MODIFY·CHANGE·ALTER 뒤를 "이름 타입 나머지"로 읽고 나머지는 검사하지 않는다.
+     * 그래서 키워드에 오타가 있어도 예외 없이 엉뚱한 변경이 된다.
+     *   MODIFY COLUM email VARCHAR(10)   → colum 컬럼을 email 타입으로 바꿈 (email 의 변경을 놓침)
+     *   ADD CONSTRANT uq UNIQUE (email)  → constrant 컬럼 추가
+     *   ADD INDX idx (bio)               → indx 컬럼을 idx(bio) 타입으로 추가
+     *   ADD COLUMN level INT NTO NULL    → NOT NULL 이 없는 컬럼 추가
+     */
+    private static void requireReadable(AlterExpression.ColumnDataType cdt) {
+        ColDataType type = cdt.getColDataType();
+        List<String> args = type.getArgumentsStringList() == null ? List.of() : type.getArgumentsStringList();
+        List<String> specs = cdt.getColumnSpecs() == null ? List.of() : cdt.getColumnSpecs();
+
+        // 타입의 괄호에는 숫자나 문자열이 온다. 이름이 오면 인덱스의 컬럼 목록이다. 예외: VARCHAR(MAX), PostGIS geometry(Point, 4326)
+        boolean postgis = type.getDataType().matches("(?i)geometry|geography");
+        for (String arg : args) {
+            boolean name = WORD.matcher(arg.toUpperCase()).matches() && !arg.equalsIgnoreCase("MAX");
+            if (name && !postgis) throw misread(cdt, arg);
+        }
+        if (!specs.isEmpty() && specs.get(0).startsWith("(`")) throw misread(cdt, specs.get(0));   // 백틱이 있으면 나머지로 온다
+
+        String prev = "";
+        for (String spec : specs) {
+            String word = spec.toUpperCase();
+            if (word.equals("USING")) return;    // TYPE t USING 식 (PostgreSQL): 뒤는 기존 값을 바꾸는 식이다
+            boolean operator = OPERATOR.matcher(word).matches();
+            boolean value = ATTRIBUTES_WITH_VALUE.contains(prev) || OPERATOR.matcher(prev).matches();   // '{}' :: jsonb
+            if (!value && WORD.matcher(word).matches()
+                    && !COLUMN_ATTRIBUTES.contains(word) && !ATTRIBUTES_WITH_VALUE.contains(word)) {
+                throw misread(cdt, spec);
+            }
+            // UNIQUE (email), BINARY (16): 속성이 아니라 제약 조건이나 타입이다. 앞 단어를 이름으로 읽은 것이다.
+            if (word.startsWith("(") && COLUMN_ATTRIBUTES.contains(prev)) throw misread(cdt, prev + " " + spec);
+            prev = value && !operator ? "" : word;
+        }
+    }
+
+    private static IllegalArgumentException misread(AlterExpression.ColumnDataType cdt, String unexpected) {
+        return new IllegalArgumentException("Unexpected \"" + unexpected + "\" in column definition (read as column \""
+                + cdt.getColumnName() + "\" of type \"" + cdt.getColDataType().getDataType()
+                + "\"): misspelled keyword or unsupported syntax");
+    }
+
+    /**
      * DROP 구문. 전에는 대상 종류를 보지 않아서 DROP INDEX idx ON users 를 "idx 테이블 삭제"로 처리했다.
      */
     private SchemaChange handleDrop(Drop drop) {
@@ -482,7 +594,15 @@ public class SqlMigrationParser {
         String name = ident(drop.getName().getName());
         return switch (type) {
             // 엔티티는 뷰에도 매핑될 수 있다. 뷰를 지우면 테이블을 지운 것과 같은 범위가 깨진다.
-            case "TABLE", "VIEW" -> new SchemaChange(name, null, ChangeType.DROP_TABLE, RiskLevel.HIGH);
+            case "TABLE", "VIEW" -> {
+                // DROP TABLE IF EXIST users 는 예외 없이 "if 테이블 삭제"로 읽히고 [EXIST, users] 가 남는다.
+                List<String> rest = drop.getParameters() == null ? List.of() : drop.getParameters();
+                if (!rest.stream().allMatch(w -> DROP_TABLE_OPTIONS.contains(w.toUpperCase()))) {
+                    throw new IllegalArgumentException("Unexpected \"" + String.join(" ", rest) + "\" after DROP "
+                            + type + " " + name + ": misspelled keyword or unsupported syntax");
+                }
+                yield new SchemaChange(name, null, ChangeType.DROP_TABLE, RiskLevel.HIGH);
+            }
             case "INDEX" -> indexDrop(dropIndexTable(drop), name);
             // SEQUENCE(@SequenceGenerator), TRIGGER 등: 영향을 판단하지 못하는 대상은 통과시키지 않는다.
             default -> throw new IllegalArgumentException("Unsupported DROP target: " + type + " " + name);
@@ -502,6 +622,8 @@ public class SqlMigrationParser {
     /** CREATE UNIQUE INDEX 는 UNIQUE 추가다 (전에는 CREATE INDEX 계열을 전부 무시했다). 일반 인덱스는 스키마 변경이 아니다. */
     private List<SchemaChange> handleCreateIndex(CreateIndex ci) {
         String type = ci.getIndex().getType() == null ? "" : ci.getIndex().getType().toUpperCase();
+        // CREATE UNIQE INDEX 도 예외 없이 "종류가 UNIQE 인 인덱스"로 읽힌다.
+        if (!INDEX_TYPES.contains(type)) throw new IllegalArgumentException("Unrecognized index type: " + type);
         if (!type.contains("UNIQUE")) return List.of();
         List<String> cols = IndexCatalog.columns(ci.getIndex());
         return List.of(new SchemaChange(ident(ci.getTable().getName()), cols.isEmpty() ? "unknown" : cols.get(0),

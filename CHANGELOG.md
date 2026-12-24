@@ -15,6 +15,76 @@
 
 ---
 
+## 23. 키워드에 오타가 난 SQL이 통과하던 문제
+
+### 문제
+
+읽지 못한 SQL은 종료 코드 3으로 막습니다(1번). 그런데 키워드에 오타가 난 구문은 "읽지 못함"으로 잡히지 않고 통과했습니다. 아래는 community 프로젝트(커밋 `4f94c67`, Java 파일 65개)에 실행한 결과입니다.
+
+| 마이그레이션 | 변경 전 | 변경 후 |
+|---|---|---|
+| `ALTER TABEL users DROP COLUMN email` | 탐지 없음, **종료 코드 0** | 종료 코드 3 |
+| `DROP TABLE IF EXIST users` | `DROP_TABLE on if`, 영향 API 0개, **종료 코드 0** | 종료 코드 3 |
+| `ALTER TABLE users MODIFY COLUM email INT` | `MODIFY_TYPE on users.colum`, 영향 API 0개, **종료 코드 0** | 종료 코드 3 |
+| `ALTER IGNORE TABLE users DROP COLUMN email` (오타가 아닌 MariaDB 문법) | 탐지 없음, **종료 코드 0** | 종료 코드 3 |
+
+오타가 없으면 앞의 세 구문은 각각 API 19개, 24개, 15개에 영향을 주어 차단됩니다.
+
+### 원인
+
+JSQLParser 4.7은 오타를 예외로 알리지 않을 때가 있습니다.
+
+1. **모르는 구문을 그대로 돌려줍니다.** `ALTER`·`CREATE` 뒤가 모르는 단어면 `UnsupportedStatement`가 됩니다. SchemaGuard는 이것을 `INSERT`처럼 스키마와 관계없는 구문으로 보고 넘어갔습니다. `IF ... ALTER TABLE ...`(`IfElseStatement`)도 같았습니다.
+2. **오타를 이름으로 읽습니다.** `ADD`·`MODIFY`·`CHANGE`·`ALTER` 뒤를 "이름 타입 나머지"로 읽고, 나머지는 검사하지 않습니다. 그래서 `MODIFY COLUM email INT`는 `COLUM` 컬럼을 `email` 타입으로 바꾸는 구문이 됩니다.
+
+### 변경
+
+오타 목록을 만들지 않았습니다. **이해하지 못한 단어가 남아 있으면 읽지 못한 구문으로 처리합니다.**
+
+- `SqlMigrationParser.read()`가 `UnsupportedStatement`와 `IfElseStatement`를 예외로 바꿉니다. `IndexCatalog`도 이 메서드로 이전 마이그레이션을 읽으므로, 이력에서 읽지 못한 구문 수가 정확해집니다.
+- 컬럼 정의에서 타입 뒤에 컬럼 속성(`NOT`, `DEFAULT`, `COMMENT` 등)이 아닌 단어가 있으면 예외를 던집니다.
+- `ALTER COLUMN`의 모르는 동작, `DROP TABLE t` 뒤에 남은 단어, `CREATE [종류] INDEX`의 모르는 종류도 예외입니다.
+- JSQLParser는 모르지만 기존 테이블을 바꾸지 않는 구문은 전처럼 통과합니다: `CREATE FULLTEXT INDEX`, `CREATE DATABASE`, `ALTER DATABASE ... CHARACTER SET`. `;`가 빠져 뒤에 붙은 구문까지 통과하지 않도록 구문 전체를 맞춰 봅니다.
+
+실패 사유에는 어떻게 읽혔는지를 적습니다. 예: `Unexpected "INT" in column definition (read as column "COLUM" of type "email")`
+
+### 검증
+
+**오타를 막는지.** 자주 쓰는 구문 26개의 키워드마다 실수를 하나씩 넣었습니다. "놓침"은 막지도 않고, 오타가 없을 때와 같은 변경으로 잡지도 못한 경우입니다.
+
+| 실수 | 개수 | 변경 전 놓침 | 변경 후 놓침 |
+|---|---|---|---|
+| 한 글자 오타 (옆 글자와 바꿈, 빠뜨림, 두 번 침, 옆 키) | 2,315 | 700 | **0** |
+| 한 글자 오타, 이름에 백틱 | 2,315 | 677 | **0** |
+| 두 글자 오타 | 4,845 | 1,397 | 1 |
+| 키워드 누락 | 125 | 32 | 7 |
+| 키워드 중복 | 125 | 30 | 2 |
+| 키워드 순서 바뀜 | 63 | 2 | 1 |
+| 세미콜론 누락 | 36 | 4 | 0 |
+
+한 글자 오타 시험은 `KeywordTypoTest`로 남겨 테스트를 돌릴 때마다 확인합니다.
+
+**정상 SQL을 새로 막지 않는지.**
+- 공개 저장소 11개의 마이그레이션 375개 파일(구문 5,932개)을 변경 전후로 비교했습니다. 판정이 바뀐 것은 9개이고, 모두 PostgreSQL의 `CREATE TRIGGER`(4개)와 `CREATE DOMAIN`(5개)입니다.
+- Hibernate, JPA Buddy, MySQL Workbench, DataGrip 형식으로 쓴 구문 122개는 판정이 모두 같습니다.
+
+**Action.** `action/`의 스크립트를 로컬에서 실행했습니다. V2~V4 시나리오는 전과 같고(HIGH 4건 / MEDIUM 2건 / 통과), 오타가 든 파일은 "병합 가능"에서 "병합 차단: HIGH 0건, 읽지 못한 SQL 있음"으로 바뀌었습니다.
+
+### 한계
+
+- **이름의 오타는 잡지 못합니다.** `ALTER TABLE usres DROP COLUMN email`은 문법이 맞고, 그런 테이블이 없다는 것은 DB를 봐야 압니다. 지금도 영향 API 0개로 통과합니다.
+- **키워드를 빠뜨렸는데 다른 뜻의 올바른 SQL이 되면 알 수 없습니다.** 예: `ADD UNIQUE INDEX`에서 `UNIQUE`를 빠뜨린 경우
+- **`CREATE TABLE` 안의 컬럼 정의는 검사하지 않습니다.** 새 테이블은 기존 코드를 깨지 않습니다.
+- **새로 막히는 정상 구문이 있습니다.** JSQLParser가 읽지 못하는 `CREATE TRIGGER`, `CREATE DOMAIN`, `CREATE USER` 등입니다. 전부터 막던 `DROP TRIGGER`, `DROP SEQUENCE`와 같은 기준입니다.
+
+**단위 테스트:** 전체 176개 통과(새로 10개)
+
+**관련 파일**
+- 신규: 테스트 `parser/KeywordTypoTest.java`
+- 수정: `parser/SqlMigrationParser.java`, `parser/IndexCatalog.java`, 테스트 `parser/SqlMigrationParserTest.java`, `parser/IndexChangeParserTest.java`, `cli/SchemaGuardCLITest.java`
+
+---
+
 ## 22. 재사용 가능한 GitHub Action (`uses: doyoung0013/schemaguard@v1`)
 
 ### 문제
