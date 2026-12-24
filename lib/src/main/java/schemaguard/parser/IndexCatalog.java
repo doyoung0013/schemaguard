@@ -1,6 +1,5 @@
 package schemaguard.parser;
 
-import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.Statement;
 import net.sf.jsqlparser.statement.alter.Alter;
@@ -130,7 +129,7 @@ public class IndexCatalog {
                 return true;
             }
 
-            Statement stmt = CCJSqlParserUtil.parse(sql);
+            Statement stmt = SqlMigrationParser.read(sql);
             if (stmt instanceof CreateTable ct)               applyCreateTable(ct, origin);
             else if (stmt instanceof CreateIndex ci)          applyCreateIndex(ci, origin);
             else if (stmt instanceof Alter alter)             applyAlter(alter, origin);
@@ -208,6 +207,11 @@ public class IndexCatalog {
                 case "RENAME" -> {
                     if (e.getColumnOldName() != null && e.getColumnName() != null)
                         renameColumn(table, SqlMigrationParser.ident(e.getColumnOldName()), SqlMigrationParser.ident(e.getColumnName()));
+                }
+                case "CHANGE" -> {   // CHANGE old new 정의 (MySQL). 인덱스는 남고 새 이름의 컬럼을 가리킨다
+                    if (e.getColumnOldName() != null && e.getColDataTypeList() != null && !e.getColDataTypeList().isEmpty())
+                        renameColumn(table, SqlMigrationParser.ident(e.getColumnOldName()),
+                                SqlMigrationParser.ident(e.getColDataTypeList().get(0).getColumnName()));
                 }
                 default -> { }
             }

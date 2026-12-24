@@ -121,6 +121,21 @@ class SchemaGuardCLITest {
     }
 
     @Test
+    void misspelledKeywordExitsThreeInsteadOfPassing() throws IOException {
+        // 전에는 앞의 것은 "변경 없음", 뒤의 것은 "if 테이블 삭제(영향 없음)"로 통과했다.
+        for (String mistyped : new String[]{"ALTER TABEL users DROP COLUMN email;", "DROP TABLE IF EXIST users;"}) {
+            Path report = tmp.resolve("report.json");
+
+            int code = run(sql(mistyped), "--report-path", report.toString());
+
+            assertEquals(SchemaGuardCLI.EXIT_PARSE_FAILURE, code, mistyped);
+            JsonNode json = readJson(report);
+            assertEquals(1, json.at("/summary/parseFailures").asInt(), mistyped);
+            assertTrue(json.at("/summary/blocked").asBoolean(), mistyped);
+        }
+    }
+
+    @Test
     void noChangesStillWritesReportAndExitsZero() throws IOException {
         Path report = tmp.resolve("report.json");
 
@@ -160,6 +175,26 @@ class SchemaGuardCLITest {
         assertEquals("ADD_NOT_NULL", json.at("/affectedApis/0/cause/type").asText());
         assertEquals("col:users.email", json.at("/affectedApis/0/impactPath/0/id").asText());
         assertEquals("repo:UserRepository.save", json.at("/affectedApis/0/impactPath/1/id").asText());
+    }
+
+    @Test
+    void changeColumnToANewNameIsHighRisk() throws IOException {
+        Path report = tmp.resolve("report.json");
+
+        int code = run(sql("ALTER TABLE users CHANGE COLUMN email mail VARCHAR(255);"), "--report-path", report.toString());
+
+        assertEquals(SchemaGuardCLI.EXIT_HIGH_RISK, code);
+        JsonNode json = readJson(report);
+        assertEquals("GET /me", json.at("/affectedApis/0/apiId").asText());
+        assertEquals("RENAME_COLUMN", json.at("/affectedApis/0/cause/type").asText());
+        assertEquals("col:users.email", json.at("/affectedApis/0/impactPath/0/id").asText());
+    }
+
+    @Test
+    void changeColumnToTheNameTheEntityAlreadyUsesOnlyComparesTheType() throws IOException {
+        // 엔티티도 새 이름(email)으로 고친 PR. 옛 이름(mail)을 쓰는 코드가 없으니 이름 변경은 영향이 없고 타입만 본다.
+        assertEquals(SchemaGuardCLI.EXIT_OK, run(sql("ALTER TABLE users CHANGE COLUMN mail email VARCHAR(255);")));
+        assertEquals(SchemaGuardCLI.EXIT_HIGH_RISK, run(sql("ALTER TABLE users CHANGE COLUMN mail email INT;")));
     }
 
     @Test

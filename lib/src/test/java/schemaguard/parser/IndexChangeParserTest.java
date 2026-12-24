@@ -256,11 +256,29 @@ class IndexChangeParserTest {
     }
 
     @Test
+    void historyChangeColumnRenamesTheIndexedColumn() {
+        IndexCatalog catalog = new IndexCatalog();
+        catalog.applyAll(HISTORY);
+        catalog.applyAll("ALTER TABLE users CHANGE COLUMN nickname nick VARCHAR(50);");
+        // MySQL 은 인덱스 이름은 그대로 두고 컬럼만 새 이름으로 바꾼다. 전에는 옛 이름(nickname)으로 기억했다.
+        assertEquals(List.of("nick", "team_id"), catalog.find("users", "uq_users_nickname").orElseThrow().columns());
+    }
+
+    @Test
     void unparseableHistoryStatementIsCountedNotThrown() {
         IndexCatalog catalog = new IndexCatalog();
         // community V1 처럼 ';' 가 빠져 두 CREATE TABLE 이 한 구문으로 붙은 경우
         catalog.applyAll("CREATE TABLE a (id BIGINT) CREATE TABLE b (id BIGINT); CREATE UNIQUE INDEX uq ON c (x);");
         assertEquals(1, catalog.failedStatements());
         assertTrue(catalog.find("c", "uq").isPresent(), "실패한 구문 뒤의 구문은 계속 반영한다");
+    }
+
+    @Test
+    void historyStatementReadWithoutExceptionButNotUnderstoodIsCounted() {
+        IndexCatalog catalog = new IndexCatalog();
+        // JSQLParser 는 ALTER IGNORE TABLE(MariaDB)을 예외 없이 "모르는 구문"으로 돌려준다. 전에는 읽은 것으로 셌다.
+        catalog.applyAll("ALTER IGNORE TABLE users ADD UNIQUE INDEX uq (email); CREATE FULLTEXT INDEX ft ON posts (content);");
+        assertEquals(1, catalog.failedStatements());
+        assertEquals(1, catalog.appliedStatements(), "기존 테이블을 바꾸지 않는 구문은 읽지 못한 것으로 세지 않는다");
     }
 }
