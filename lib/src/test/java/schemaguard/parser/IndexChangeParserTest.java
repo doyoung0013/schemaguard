@@ -256,6 +256,15 @@ class IndexChangeParserTest {
     }
 
     @Test
+    void historyChangeColumnRenamesTheIndexedColumn() {
+        IndexCatalog catalog = new IndexCatalog();
+        catalog.applyAll(HISTORY);
+        catalog.applyAll("ALTER TABLE users CHANGE COLUMN nickname nick VARCHAR(50);");
+        // MySQL 은 인덱스 이름은 그대로 두고 컬럼만 새 이름으로 바꾼다. 전에는 옛 이름(nickname)으로 기억했다.
+        assertEquals(List.of("nick", "team_id"), catalog.find("users", "uq_users_nickname").orElseThrow().columns());
+    }
+
+    @Test
     void unparseableHistoryStatementIsCountedNotThrown() {
         IndexCatalog catalog = new IndexCatalog();
         // community V1 처럼 ';' 가 빠져 두 CREATE TABLE 이 한 구문으로 붙은 경우

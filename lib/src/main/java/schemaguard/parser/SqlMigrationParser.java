@@ -482,6 +482,13 @@ public class SqlMigrationParser {
                         requireReadable(cdt);
                         String col = ident(cdt.getColumnName());
 
+                        // CHANGE old new 정의 (MySQL): 이름과 타입을 함께 바꾼다. 이름이 그대로면 MODIFY 와 같다.
+                        String old = expr.getColumnOldName() == null ? col : ident(expr.getColumnOldName());
+                        if (!old.equals(col)) {
+                            result.add(new SchemaChange(table, old, col, ChangeType.RENAME_COLUMN, RiskLevel.HIGH));
+                        }
+
+                        // 타입은 새 이름의 컬럼에서 본다. 엔티티도 새 이름으로 바꾼 PR 이면 이름 변경은 영향이 없고 타입만 비교하면 된다.
                         // 최종 분류(호환/축소/NOT NULL/비호환)는 엔티티 매핑과 비교하는 ChangeClassifier 가 한다.
                         result.add(new SchemaChange(
                                 table,

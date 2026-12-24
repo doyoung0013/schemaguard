@@ -15,6 +15,46 @@
 
 ---
 
+## 24. `CHANGE COLUMN`으로 바꾼 컬럼 이름을 놓치던 문제
+
+### 문제
+
+MySQL의 `CHANGE COLUMN old new 정의`는 컬럼의 이름과 타입을 함께 바꿉니다. SchemaGuard는 이것을 **새 이름의 타입 변경**으로만 읽었습니다. 아래는 community 프로젝트(커밋 `4f94c67`)에 실행한 결과입니다.
+
+| 마이그레이션 | 변경 전 | 변경 후 |
+|---|---|---|
+| `ALTER TABLE users CHANGE COLUMN email mail VARCHAR(100)` | `MODIFY_TYPE on users.mail`, 영향 API 0개, **종료 코드 0** | `RENAME_COLUMN on users.email`, 영향 API 19개, 종료 코드 1 |
+| `ALTER TABLE users RENAME COLUMN email TO mail` (이름만 바꾸는 같은 변경) | 영향 API 19개, 종료 코드 1 | 같음 |
+
+코드는 옛 이름 `email`을 쓰는데 새 이름 `mail`로 영향을 찾았으니 아무것도 나오지 않았습니다. 23번의 오타는 DB가 거부하지만 이 구문은 그대로 실행됩니다. 통과하면 배포한 뒤에 API가 실패합니다.
+
+### 변경
+
+- `SqlMigrationParser`: 옛 이름과 새 이름이 다르면 `RENAME_COLUMN`을 기록합니다. 새 이름의 타입 변경도 전처럼 기록합니다.
+  - 타입은 새 이름의 컬럼에서 봅니다. 같은 PR에서 엔티티도 새 이름으로 고쳤다면 이름 변경은 영향이 없고, 새 정의가 엔티티와 맞는지만 보면 되기 때문입니다.
+  - 이름이 그대로면(`CHANGE email email ...`) 타입 변경만 기록합니다. MySQL은 컬럼 이름의 대소문자를 구분하지 않으므로 `CHANGE email Email ...`도 같습니다.
+- `IndexCatalog`: 이전 마이그레이션의 `CHANGE`를 인덱스의 컬럼 이름에 반영합니다. 전에는 옛 이름으로 기억해서, 나중에 그 인덱스를 지울 때 잠금 범위 경고(18번)가 나오지 않았습니다.
+
+### 검증
+
+**community의 모든 컬럼.** 테이블 10개의 컬럼 52개마다 `CHANGE`와 `RENAME COLUMN`을 실행해 비교했습니다.
+
+| | 변경 전 | 변경 후 |
+|---|---|---|
+| `CHANGE`의 영향 API와 종료 코드가 `RENAME COLUMN`과 같은 컬럼 | 0개 | **52개** |
+| 엔티티도 새 이름으로 고친 PR에서 이름 변경 때문에 걸린 API | 0개 | 0개 |
+
+**이전 마이그레이션에서 `CHANGE`로 이름을 바꾼 컬럼의 인덱스를 삭제** (`scripts/lock-experiment/project`): 잠금 범위 경고가 0건에서 2건이 됐습니다. 이름을 `RENAME COLUMN`으로 바꾼 경우와 같습니다.
+
+**공개 저장소의 마이그레이션 구문 5,932개**(23번과 같은 파일): 판정이 바뀐 것은 11개이고, 모두 `CHANGE`로 컬럼 이름을 바꾸는 구문입니다. `CHANGE` 24개 중 16개가 이름 변경이었습니다. 15개는 이제 탐지하고, 1개는 JSQLParser가 `size`를 컬럼 이름으로 읽지 못해 전부터 종료 코드 3입니다.
+
+**단위 테스트:** 전체 181개 통과(새로 5개). `KeywordTypoTest`의 `CHANGE COLUMN email mail ...`도 이제 이름 변경까지 확인합니다.
+
+**관련 파일**
+- 수정: `parser/SqlMigrationParser.java`, `parser/IndexCatalog.java`, 테스트 `parser/SqlMigrationParserTest.java`, `parser/IndexChangeParserTest.java`, `cli/SchemaGuardCLITest.java`
+
+---
+
 ## 23. 키워드에 오타가 난 SQL이 통과하던 문제
 
 ### 문제

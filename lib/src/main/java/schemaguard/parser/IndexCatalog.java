@@ -208,6 +208,11 @@ public class IndexCatalog {
                     if (e.getColumnOldName() != null && e.getColumnName() != null)
                         renameColumn(table, SqlMigrationParser.ident(e.getColumnOldName()), SqlMigrationParser.ident(e.getColumnName()));
                 }
+                case "CHANGE" -> {   // CHANGE old new 정의 (MySQL). 인덱스는 남고 새 이름의 컬럼을 가리킨다
+                    if (e.getColumnOldName() != null && e.getColDataTypeList() != null && !e.getColDataTypeList().isEmpty())
+                        renameColumn(table, SqlMigrationParser.ident(e.getColumnOldName()),
+                                SqlMigrationParser.ident(e.getColDataTypeList().get(0).getColumnName()));
+                }
                 default -> { }
             }
         }

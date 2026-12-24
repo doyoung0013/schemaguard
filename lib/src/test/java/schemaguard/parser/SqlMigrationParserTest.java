@@ -135,6 +135,42 @@ class SqlMigrationParserTest {
     }
 
     @Test
+    void changeColumnToANewNameIsARenameAndATypeChange() {
+        // 전에는 새 이름(mail)의 타입 변경으로만 읽었다. 코드에는 옛 이름만 있으니 영향 API 0개로 통과했다.
+        for (String sql : new String[]{
+                "ALTER TABLE users CHANGE COLUMN email mail VARCHAR(100) NOT NULL AFTER id;",
+                "ALTER TABLE `users` CHANGE `email` `mail` VARCHAR(100) NOT NULL;"}) {
+            SqlMigrationParser.ParseResult r = parser.parseSQL(sql);
+
+            assertFalse(r.hasFailures(), () -> "unexpected failures: " + r.failures());
+            assertEquals(2, r.changes().size(), () -> r.changes().toString());
+            SchemaChange rename = r.changes().get(0);
+            assertEquals(ChangeType.RENAME_COLUMN, rename.getChangeType());
+            assertEquals("email", rename.getColumnName());
+            assertEquals("mail", rename.getNewName());
+            SchemaChange type = r.changes().get(1);
+            assertEquals(ChangeType.MODIFY_TYPE, type.getChangeType());
+            assertEquals("mail", type.getColumnName());
+            assertEquals("VARCHAR(100) NOT NULL", type.getColumnDef().toString());
+        }
+    }
+
+    @Test
+    void changeColumnKeepingTheNameIsOnlyATypeChange() {
+        // MySQL 은 컬럼 이름의 대소문자를 구분하지 않는다. email → Email 은 이름 변경이 아니다.
+        for (String sql : new String[]{
+                "ALTER TABLE users CHANGE COLUMN email email VARCHAR(50);",
+                "ALTER TABLE users CHANGE email Email VARCHAR(50);"}) {
+            SqlMigrationParser.ParseResult r = parser.parseSQL(sql);
+
+            assertFalse(r.hasFailures(), () -> "unexpected failures: " + r.failures());
+            assertEquals(1, r.changes().size(), () -> r.changes().toString());
+            assertEquals(ChangeType.MODIFY_TYPE, r.changes().get(0).getChangeType());
+            assertEquals("email", r.changes().get(0).getColumnName());
+        }
+    }
+
+    @Test
     void alterColumnSetNotNullAndTypeChangeAreDetected() {
         SqlMigrationParser.ParseResult r = parser.parseSQL("""
                 ALTER TABLE users ALTER COLUMN email SET NOT NULL;
